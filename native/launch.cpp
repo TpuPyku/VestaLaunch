@@ -26,9 +26,10 @@
 #include "stb_image.h"
 #include "vrvc.h"    // VestaCore: the reverse gear (RvcReverse)
 #include "vtask.h"   // VestaCore: the task manager's processes, windows and load
+#include "vappwait.h"   // VestaCore: a started program's window - which, how long (OnWaitTimer)
 #include "vlogfile.h"   // VestaCore: a log per boot
 #include "vversion.h"   // VestaCore: the version "major.minor.YYMMDD" (the date: this file's build)
-static const wchar_t* const kRelease = L"1.07";   // raise by hand: minor - significant changes, major - big releases
+static const wchar_t* const kRelease = L"1.08";   // raise by hand: minor - significant changes, major - big releases
 
 #define APP_CLASS L"VestaLaunch_Wnd"
 
@@ -99,11 +100,16 @@ struct App {
 };
 
 // The stock shell stays topmost, so a started program must be raised above it explicitly.
-// After the start its window is looked for every 300 ms for up to kWaitMs.
-enum { TIMER_CLOCK = 1, TIMER_WAIT = 2, kWaitMs = 20000, kMaxRaised = 16 };
+// After the start its window is looked for every 300 ms for up to a minute (VestaCore vappwait.h: which window, when
+// the wait ends; a user's unit 2026-12-02: Navitel stayed in the background, as in VestaHome).
+enum { TIMER_CLOCK = 1, TIMER_WAIT = 2, kMaxRaised = 16 };
 static DWORD s_waitPid;
 static int   s_waitApp = -1;
 static DWORD s_waitTick;
+static Screen s_waitScreen;    // the screen at the start: another one opened meanwhile ends the wait
+static HANDLE s_waitProc;      // the started process (has it ended: a launcher), NULL = not known
+static bool   s_waitProcOwned;
+static AppSnap s_waitSnap;     // the processes with a window at the start (vappwait.h)
 static HWND  s_raised[kMaxRaised];   // windows we made topmost; dropped again when the shell is shown
 static int   s_raisedCount;
 
@@ -1281,23 +1287,139 @@ static void Remember(const wchar_t* path, HANDLE proc, DWORD pid)
 
 struct FindApp { HWND found; };
 static BOOL CALLBACK EnumApp(HWND h, LPARAM lp);
+static bool s_findHidden;   // EnumApp: a hidden window too (a running program that hid itself: its own "minimize")
+static void Log(const wchar_t* fmt, ...);
+static void RaiseApp(HWND h, const wchar_t* why);
+
+// A process's handle to wait on: opened here (*owned), else the one it was started with (s_running); NULL if none.
+static HANDLE ProcHandle(DWORD pid, bool* owned)
+{
+#ifdef UNDER_CE
+    HANDLE h = OpenProcess(0, FALSE, pid);
+#else
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+#endif
+    *owned = h != NULL;
+    for (int k = 0; !h && k < kMaxRunning; k++)
+        if (s_running[k].proc && s_running[k].pid == pid)
+            h = s_running[k].proc;
+    return h;
+}
+
+// The wait for a started program's window (OnWaitTimer): its process, the screen it was started from.
+static void WaitStop()
+{
+    KillTimer(s_wnd, TIMER_WAIT);
+    if (s_waitProc && s_waitProcOwned)
+        CloseHandle(s_waitProc);
+    s_waitProc = NULL;
+    s_waitApp = -1;
+}
+
+static void WaitStart(int app, DWORD pid)
+{
+    WaitStop();
+    s_waitApp = app;
+    s_waitPid = pid;
+    s_waitTick = GetTickCount();
+    s_waitScreen = s_screen;
+    s_waitProc = ProcHandle(pid, &s_waitProcOwned);
+    SetTimer(s_wnd, TIMER_WAIT, 300, NULL);
+}
+
+static BOOL CALLBACK EnumSnap(HWND h, LPARAM)
+{
+    DWORD pid = 0;
+    if (IsWindowVisible(h) && !GetParent(h) && GetWindowThreadProcessId(h, &pid))
+        AppSnapAdd(&s_waitSnap, pid);
+    return TRUE;
+}
+
+// Before a start: the processes with a window now (a window of another one later is new - a launcher's program).
+static void WaitSnap()
+{
+    AppSnapClear(&s_waitSnap);
+    EnumWindows(EnumSnap, 0);
+}
+
+// A process of the program's exe running (started before our restart, or by a launcher), 0 if none.
+static DWORD ExePid(const wchar_t* path)
+{
+    static TaskInfo t;
+    TaskSample(&t, s_wnd);
+    for (int k = 0; k < t.procCount; k++)
+        if (AppExeIs(path, t.proc[k].name))
+            return t.proc[k].pid;
+    return 0;
+}
+
+// The window of s_waitApp / s_waitPid: a visible one, else a hidden one (*hidden).
+static HWND FindAppWindow(bool* hidden)
+{
+    FindApp f = { NULL };
+    EnumWindows(EnumApp, (LPARAM)&f);
+    *hidden = !f.found;
+    s_findHidden = true;
+    if (!f.found)
+        EnumWindows(EnumApp, (LPARAM)&f);
+    s_findHidden = false;
+    return f.found;
+}
+
+// The running copy of program i - started from here, its window "class!title" open, or a process of its exe (*how):
+// its window, a hidden one too (*hidden), NULL if none; s_waitApp, s_waitPid (0: no process known) set.
+static HWND RunningWindow(int i, const wchar_t** how, bool* hidden)
+{
+    const App& a = s_apps[i];
+    bool byClass = a.wclass[0] || a.wtitle[0];
+    DWORD pid = RunningPid(a.path);
+    *how = pid ? L"started from here" : byClass ? L"by class!title" : L"by exe name";
+    if (!pid && !byClass)
+        pid = ExePid(a.path);
+    WaitStop();
+    s_waitApp = i;
+    s_waitPid = pid;
+    *hidden = false;
+    return pid || byClass ? FindAppWindow(hidden) : NULL;
+}
+
+// Already running: its window to the front, a hidden one shown again; a process without a window yet (or the camera
+// up) waited for. false: not running.
+static bool RaiseRunning(int i)
+{
+    const App& a = s_apps[i];
+    const wchar_t* how;
+    bool hidden;
+    HWND h = RunningWindow(i, &how, &hidden);
+    DWORD pid = s_waitPid;
+    if (!h && !pid) {
+        s_waitApp = -1;
+        return false;
+    }
+    _snwprintf(s_status, 96, L"уже запущена: %s", a.name);
+    if (!h || s_reverse) {
+        Log(L"apps: %s - already running (%s), process %08X: %s", a.name, how, pid,
+            h ? L"the camera is up - waiting" : L"no window - waiting for it");
+        WaitSnap();
+        WaitStart(i, pid);
+        return true;
+    }
+    wchar_t why[64];
+    _snwprintf(why, 64, L"already running (%s)%s", how, hidden ? L", hidden window shown" : L"");
+    why[63] = 0;
+    RaiseApp(h, why);
+    s_waitApp = -1;
+    return true;
+}
 
 static void RunApp(int i)
 {
     const App& a = s_apps[i];
-    // Already running (started from here, or its window "class!title" is open): bring it to the front.
-    s_waitPid = RunningPid(a.path);
-    s_waitApp = i;
-    FindApp f = { NULL };
-    if (!s_waitPid && (a.wclass[0] || a.wtitle[0]))
-        EnumWindows(EnumApp, (LPARAM)&f);
-    if (s_waitPid || f.found) {
-        s_waitTick = GetTickCount();
-        SetTimer(s_wnd, TIMER_WAIT, 300, NULL);
-        _snwprintf(s_status, 96, L"уже запущена: %s", a.name);
+    if (s_waitApp >= 0 && s_waitApp != i)
+        Log(L"apps: %s - the wait for its window dropped: %s chosen", s_apps[s_waitApp].name, a.name);
+    if (RaiseRunning(i))
         return;
-    }
-    s_waitApp = -1;
+    WaitSnap();
     PROCESS_INFORMATION pi;
 #ifdef UNDER_CE
     LPSTARTUPINFO si = NULL;          // must be NULL on Windows CE
@@ -1316,12 +1438,11 @@ static void RunApp(int i)
     if (a.exists && CreateProcess(a.path, args, NULL, NULL, FALSE, 0, NULL, NULL, si, &pi)) {
         CloseHandle(pi.hThread);
         Remember(a.path, pi.hProcess, pi.dwProcessId);
-        s_waitPid = pi.dwProcessId;
-        s_waitApp = i;
-        s_waitTick = GetTickCount();
-        SetTimer(s_wnd, TIMER_WAIT, 300, NULL);
+        WaitStart(i, pi.dwProcessId);
+        Log(L"apps: %s - started, process %08X; waiting for its window", a.name, pi.dwProcessId);
         _snwprintf(s_status, 96, L"запускается: %s", a.name);
     } else {
+        Log(L"apps: %s - not started (%s)", a.name, a.exists ? L"CreateProcess failed" : L"no file");
         _snwprintf(s_status, 96, L"не запускается: %s", a.name);
     }
 }
@@ -1331,7 +1452,7 @@ static void RunApp(int i)
 
 static BOOL CALLBACK EnumApp(HWND h, LPARAM lp)
 {
-    if (h == s_wnd || !IsWindowVisible(h) || GetParent(h))
+    if (h == s_wnd || (!s_findHidden && !IsWindowVisible(h)) || GetParent(h))
         return TRUE;
     const App& a = s_apps[s_waitApp];
     bool match;
@@ -1343,7 +1464,7 @@ static BOOL CALLBACK EnumApp(HWND h, LPARAM lp)
     } else {
         DWORD pid = 0;
         GetWindowThreadProcessId(h, &pid);
-        match = pid == s_waitPid;
+        match = pid && pid == s_waitPid;
     }
     if (match) {
         ((FindApp*)lp)->found = h;
@@ -1365,15 +1486,7 @@ static void StopGuard()
 static void StartGuard(DWORD pid)
 {
     StopGuard();
-#ifdef UNDER_CE
-    s_guard = OpenProcess(0, FALSE, pid);
-#else
-    s_guard = OpenProcess(SYNCHRONIZE, FALSE, pid);
-#endif
-    s_guardOwned = s_guard != NULL;
-    for (int k = 0; !s_guard && k < kMaxRunning; k++)   // no OpenProcess: the handle we started it with
-        if (s_running[k].proc && s_running[k].pid == pid)
-            s_guard = s_running[k].proc;
+    s_guard = ProcHandle(pid, &s_guardOwned);   // (no OpenProcess: the handle we started it with)
     s_guardPid = pid;
     s_guardSeen = GetTickCount();
     if (s_guard)
@@ -1486,40 +1599,93 @@ static void FrontHome(HWND h)
     SetForegroundWindow(h);
 }
 
+// A started program's window in front (VestaHome's: no backdrop, no guard; others: topmost over the backdrop,
+// guarded), we hide; into the log: which window and why (a user's unit 2026-12-02: Navitel stayed behind).
+static void RaiseApp(HWND h, const wchar_t* why)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    bool home = IsHome(h);
+    if (home) {
+        FrontHome(h);
+    } else {
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);   // (shows a hidden one)
+        PutBackdropUnder(h);   // a tap beside a smaller window must not reach the shell
+        SetForegroundWindow(h);
+        if (s_raisedCount < kMaxRaised)
+            s_raised[s_raisedCount++] = h;
+        StartGuard(pid);
+    }
+    wchar_t cls[48] = L"", title[64] = L"";
+    GetClassName(h, cls, 48);
+    GetWindowText(h, title, 64);
+    Log(L"apps: %s - %s: window %08X \"%s\" (%s) of process %08X, %s", s_apps[s_waitApp].name, why,
+        (unsigned)(UINT_PTR)h, title, cls, (unsigned)pid, home ? L"VestaHome: no guard" : s_guard ? L"guard on" : L"guard OFF");
+    s_status[0] = 0;
+    ShowWindow(s_wnd, SW_HIDE);   // the program is on top now; we come back when it closes (guard)
+}
+
+static BOOL CALLBACK EnumNew(HWND h, LPARAM lp)   // a window that came after the start (AppWinNew)
+{
+    DWORD pid = 0;
+    wchar_t cls[48] = L"";
+    if (!IsWindowVisible(h) || GetParent(h) || !GetWindowThreadProcessId(h, &pid))
+        return TRUE;
+    GetClassName(h, cls, 48);
+    if (!AppWinNew(&s_waitSnap, pid, GetCurrentProcessId(), cls))
+        return TRUE;
+    *(HWND*)lp = h;
+    return FALSE;
+}
+
+// The wait ended with a window: its own (own), or a new one.
+static void WaitRaise(HWND h, bool own, unsigned el, bool exited)
+{
+    wchar_t why[96];
+    _snwprintf(why, 96, own ? L"its window after %u ms" : exited ? L"a new window after %u ms (process %08X ended)"
+               : L"a new window after %u ms (process %08X without a window)", el, (unsigned)s_waitPid);
+    why[95] = 0;
+    RaiseApp(h, why);
+}
+
+// The wait ended without a window: the user chose something else, or none in the minute.
+static void WaitGiveUp(int step, unsigned el, bool exited)
+{
+    const wchar_t* name = s_apps[s_waitApp].name;
+    if (step == AW_LEFT) {
+        Log(L"apps: %s - the wait for its window dropped after %u ms: %s", name, el,
+            IsWindowVisible(s_wnd) ? L"another screen opened" : L"the launcher left");
+        return;
+    }
+    Log(L"apps: %s - no window in %u ms (process %08X %s, no new windows)", name, el, (unsigned)s_waitPid,
+        exited ? L"ended" : L"runs");
+    _snwprintf(s_status, 96, L"окно не найдено: %s", name);
+}
+
+// Every 300 ms while a started program's window is awaited (VestaCore vappwait.h AppWaitStep); each outcome logged.
 static void OnWaitTimer()
 {
     if (s_waitApp < 0) {
-        KillTimer(s_wnd, TIMER_WAIT);
+        WaitStop();
         return;
     }
+    if (s_reverse)   // (the shell's camera in front: nothing over it, the wait goes on)
+        return;
     FindApp f = { NULL };
     EnumWindows(EnumApp, (LPARAM)&f);
-    if (f.found && IsHome(f.found)) {
-        KillTimer(s_wnd, TIMER_WAIT);
-        FrontHome(f.found);
-        Log(L"program in front: %s (VestaHome: no guard)", s_apps[s_waitApp].name);
-        s_status[0] = 0;
-        s_waitApp = -1;
-        ShowWindow(s_wnd, SW_HIDE);
-    } else if (f.found) {
-        KillTimer(s_wnd, TIMER_WAIT);
-        SetWindowPos(f.found, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        PutBackdropUnder(f.found);   // a tap beside a smaller window must not reach the shell
-        SetForegroundWindow(f.found);
-        if (s_raisedCount < kMaxRaised)
-            s_raised[s_raisedCount++] = f.found;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(f.found, &pid);
-        StartGuard(pid);
-        Log(L"program in front: %s (pid %u), guard %s", s_apps[s_waitApp].name, (unsigned)pid, s_guard ? L"on" : L"OFF");
-        s_status[0] = 0;
-        s_waitApp = -1;
-        ShowWindow(s_wnd, SW_HIDE);   // the program is on top now; we come back when it closes (guard)
-    } else if (GetTickCount() - s_waitTick > kWaitMs) {
-        KillTimer(s_wnd, TIMER_WAIT);
-        _snwprintf(s_status, 96, L"окно не найдено: %s", s_apps[s_waitApp].name);
-        s_waitApp = -1;
-    }
+    HWND fresh = NULL;
+    EnumWindows(EnumNew, (LPARAM)&fresh);
+    unsigned el = GetTickCount() - s_waitTick;
+    bool exited = s_waitProc && !Alive(s_waitProc);
+    bool left = s_screen != s_waitScreen || !IsWindowVisible(s_wnd);   // another screen, or "Back" / Exit_Navi
+    int step = AppWaitStep(left, f.found != NULL, fresh != NULL, exited, el);
+    if (step == AW_WAIT)
+        return;
+    if (step == AW_RAISE || step == AW_RAISE_NEW)
+        WaitRaise(step == AW_RAISE ? f.found : fresh, step == AW_RAISE, el, exited);
+    else
+        WaitGiveUp(step, el, exited);
+    WaitStop();
 }
 
 // ---------------------------------------------------------------- task manager
@@ -1806,7 +1972,7 @@ static void DeleteEdit()
     FreeAppIcon(s_apps[s_editIdx]);
     memmove(&s_apps[s_editIdx], &s_apps[s_editIdx + 1], (s_appCount - s_editIdx - 1) * sizeof(App));
     s_appCount--;
-    s_waitApp = -1;   // indices moved: stop waiting for a window of a started program
+    WaitStop();   // indices moved: stop waiting for a window of a started program
     s_delArmed = false;
     FinishEdit();
 }

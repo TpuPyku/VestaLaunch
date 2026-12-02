@@ -18,11 +18,15 @@ set CORE=%~dp0..\..\VestaCore
 if not exist "%CORE%\vtask.cpp" set CORE=%~dp0..\core
 if not exist "%CORE%\vtask.cpp" goto nocore
 echo === VestaCore: %CORE%
-set SRC=%SRC% "%CORE%\vtask.cpp" "%CORE%\vrvc.cpp" "%CORE%\vlogfile.cpp"
+set SRC=%SRC% "%CORE%\vtask.cpp" "%CORE%\vrvc.cpp" "%CORE%\vlogfile.cpp" "%CORE%\vappwait.cpp"
 
 if not exist obj\arm mkdir obj\arm
 if not exist obj\pc  mkdir obj\pc
 if not exist "%OUT%" mkdir "%OUT%"
+
+rem the started program's window (VestaCore vappwait): its test first
+call "%CORE%\test_vappwait.bat"
+if errorlevel 1 goto fail
 
 echo === icon (app.rc, same .res for both builds)
 rc /fo obj\app.res app.rc
