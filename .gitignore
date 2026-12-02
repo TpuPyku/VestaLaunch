@@ -37,3 +37,4 @@
 # build intermediates (build.bat / make_payload.py make them again)
 obj/
 payload.bin
+VestaLaunch/boot.txt

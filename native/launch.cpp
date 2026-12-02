@@ -26,6 +26,7 @@
 #include "stb_image.h"
 #include "vrvc.h"    // VestaCore: the reverse gear (RvcReverse)
 #include "vtask.h"   // VestaCore: the task manager's processes, windows and load
+#include "vlogfile.h"   // VestaCore: a log per boot
 #include "vversion.h"   // VestaCore: the version "major.minor.YYMMDD" (the date: this file's build)
 static const wchar_t* const kRelease = L"1.06";   // raise by hand: minor - significant changes, major - big releases
 
@@ -2120,13 +2121,13 @@ static bool LogDir(wchar_t* dir)
 #endif
 }
 
-// A short log (shows on the unit who covered us), on removable media only; cut when it grows over 32 KB.
+// A short log (shows on the unit who covered us), on removable media only; cut when it grows over 32 KB. A file per
+// boot of the unit: VestaLaunch_<boot>[_<date>].log (VestaCore vlogfile; the user 2026-12-02).
 static void Log(const wchar_t* fmt, ...)
 {
-    wchar_t path[MAX_PATH], line[200];
-    if (!LogDir(path))
+    wchar_t dir[MAX_PATH], path[MAX_PATH], line[200];
+    if (!LogDir(dir) || !VLogPath(dir, L"VestaLaunch", path))
         return;
-    wcscat(path, L"VestaLaunch.log");
     va_list a;
     va_start(a, fmt);
     _vsnwprintf(line, 200, fmt, a);
